@@ -1,0 +1,16 @@
+{
+  "name": "rockyfix-job-tracker",
+  "version": "1.0.0",
+  "description": "Mobile job tracker for a windshield repair business, with unit and end-to-end tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-reporter=spec tests/unit/*.test.js",
+    "test:e2e": "playwright test",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "http-server": "^14.1.1"
+  },
+  "license": "MIT"
+}
