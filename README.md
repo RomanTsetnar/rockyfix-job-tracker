@@ -1,6 +1,6 @@
 # Rockyfix Job Tracker
 
-![Tests](../../actions/workflows/tests.yml/badge.svg)
+[![Tests](https://github.com/RomanTsetnar/rockyfix-job-tracker/actions/workflows/tests.yml/badge.svg)](https://github.com/RomanTsetnar/rockyfix-job-tracker/actions/workflows/tests.yml)
 
 A mobile web app I built to run my windshield repair business, [Rockyfix](https://rockyfixautoglass.com) in Colorado Springs. I use it on every job to look up a car, log the repair, attach before and after photos, and track payments from customers and insurance companies.
 
