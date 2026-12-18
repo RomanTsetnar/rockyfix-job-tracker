@@ -136,3 +136,90 @@ describe('esc: HTML escaping of customer input (XSS guard)', () => {
     assert.equal(L.esc("O'Brien & Sons"), 'O&#39;Brien &amp; Sons');
   });
 });
+
+// Dealer invoices come from the Square Invoices API. Amounts there are in cents,
+// and an invoice can have more than one payment request (deposit + balance).
+const sqInvoice = (over = {}) => ({
+  id: 'inv_1', invoice_number: '000123', status: 'UNPAID', title: 'Chip repairs, used lot',
+  primary_recipient: { company_name: 'Perkins Motors' },
+  sale_or_service_date: '2026-11-03', created_at: '2026-11-03T12:00:00Z', updated_at: '2026-11-10T12:00:00Z',
+  public_url: 'https://squareup.com/pay-invoice/abc',
+  payment_requests: [{ computed_amount_money: { amount: 24000 }, total_completed_amount_money: { amount: 0 }, due_date: '2026-12-03' }],
+  ...over,
+});
+
+describe('normInv: reading a Square invoice', () => {
+  test('converts cents to dollars and keeps number, dealer, dates and status', () => {
+    const i = L.normInv(sqInvoice());
+    assert.equal(i.amt, 240); assert.equal(i.paid, 0);
+    assert.equal(i.num, '000123'); assert.equal(i.name, 'Perkins Motors');
+    assert.equal(i.date, '2026-11-03'); assert.equal(i.due, '2026-12-03'); assert.equal(i.status, 'UNPAID');
+  });
+  test('adds up several payment requests and uses the latest due date', () => {
+    const i = L.normInv(sqInvoice({ status: 'PARTIALLY_PAID', payment_requests: [
+      { computed_amount_money: { amount: 10000 }, total_completed_amount_money: { amount: 10000 }, due_date: '2026-11-10' },
+      { computed_amount_money: { amount: 15050 }, total_completed_amount_money: { amount: 0 }, due_date: '2026-12-10' },
+    ] }));
+    assert.equal(i.amt, 250.5); assert.equal(i.paid, 100); assert.equal(i.due, '2026-12-10');
+  });
+  test('a PAID invoice counts as fully paid and records the paid date', () => {
+    const i = L.normInv(sqInvoice({ status: 'PAID' }));
+    assert.equal(i.paid, 240); assert.equal(i.paidOn, '2026-11-10');
+  });
+  test('uses the person\'s name when there is no company, and "Unknown" when there is neither', () => {
+    assert.equal(L.normInv(sqInvoice({ primary_recipient: { given_name: 'Dana', family_name: 'Ruiz' } })).name, 'Dana Ruiz');
+    assert.equal(L.normInv(sqInvoice({ primary_recipient: undefined })).name, 'Unknown');
+  });
+  test('falls back to the created date when there is no service date', () => {
+    assert.equal(L.normInv(sqInvoice({ sale_or_service_date: undefined })).date, '2026-11-03');
+  });
+  test('keeps only real Square links (negative test)', () => {
+    assert.equal(L.normInv(sqInvoice()).url, 'https://squareup.com/pay-invoice/abc');
+    assert.equal(L.normInv(sqInvoice({ public_url: 'https://evil.example/squareup.com/' })).url, '');
+    assert.equal(L.normInv(sqInvoice({ public_url: 'javascript:alert(1)' })).url, '');
+  });
+  test('handles an invoice with no payment requests', () => {
+    const i = L.normInv(sqInvoice({ payment_requests: undefined }));
+    assert.equal(i.amt, 0); assert.equal(i.due, '');
+  });
+  test('cuts very long titles to 140 characters', () => {
+    assert.equal(L.normInv(sqInvoice({ title: 'x'.repeat(500) })).title.length, 140);
+  });
+});
+
+describe('invOwed and invOverdue: what a dealer still owes', () => {
+  test('owed is amount minus paid, rounded to cents', () => {
+    assert.equal(L.invOwed({ amt: 250.5, paid: 100 }), 150.5);
+    assert.equal(L.invOwed({ amt: 0.3, paid: 0.1 }), 0.2);
+  });
+  test('owed never goes below zero when a dealer overpays', () => {
+    assert.equal(L.invOwed({ amt: 100, paid: 120 }), 0);
+  });
+  test('overdue only when money is owed and the due date has passed', () => {
+    assert.equal(L.invOverdue({ amt: 100, paid: 0, due: '2000-01-01' }), true);
+    assert.ok(!L.invOverdue({ amt: 100, paid: 100, due: '2000-01-01' }), 'paid invoice is never overdue');
+    assert.ok(!L.invOverdue({ amt: 100, paid: 0, due: '2999-01-01' }), 'future due date');
+    assert.ok(!L.invOverdue({ amt: 100, paid: 0, due: L.today() }), 'due today is not late yet');
+    assert.ok(!L.invOverdue({ amt: 100, paid: 0, due: '' }), 'no due date');
+  });
+  test('counts days late', () => {
+    const d = new Date(); d.setDate(d.getDate() - 5);
+    assert.equal(L.daysLate({ due: L.ymd(d) }), 5);
+  });
+});
+
+describe('tally: jobs plus dealer invoices', () => {
+  const jobs = [{ items: [{ type: 'Rock chip' }], total: 60, charge: 60, paid: 'Square (card)' }];
+  const invs = [{ amt: 240, paid: 240 }, { amt: 250.5, paid: 100 }];
+  const t = L.tally(jobs, invs);
+  test('dealer invoices add to billed, collected and still owed', () => {
+    assert.equal(t.billed, 550.5); assert.equal(t.coll, 400); assert.equal(t.owed, 150.5);
+  });
+  test('dealer totals are reported separately and do not count as visits', () => {
+    assert.equal(t.dlr, 490.5); assert.equal(t.dlrP, 340); assert.equal(t.dlrO, 150.5);
+    assert.equal(t.invs, 2); assert.equal(t.visits, 1); assert.equal(t.card, 60);
+  });
+  test('without invoices the numbers are the same as before', () => {
+    assert.deepEqual({ ...L.tally(jobs), }, { ...L.tally(jobs, []) });
+  });
+});

@@ -164,10 +164,56 @@ const img=id=>'/_blob/'+encodeURIComponent(id);
 /* render */
 function render(){
   const v=view.name;
-  app.innerHTML=v==='sales'?salesView():v==='settings'?settingsView():v==='vehicle'?vehicleView():v==='vform'?vehicleForm():v==='jform'?jobForm():home();
+  app.innerHTML=v==='invoices'?invoicesView():v==='sales'?salesView():v==='settings'?settingsView():v==='vehicle'?vehicleView():v==='vform'?vehicleForm():v==='jform'?jobForm():home();
   if(v==='home'){const s=$('#q');if(s&&view.focus){s.focus();s.setSelectionRange(s.value.length,s.value.length)}}
 }
-function soft(){if(view.name==='home'||view.name==='vehicle'||view.name==='sales')render()}
+function soft(){if(['home','vehicle','sales','invoices'].includes(view.name)&&!(view.name==='home'&&document.activeElement&&document.activeElement.id==='q'))render()}
+/* dealer invoices (read from Square) */
+let INV=[],INVsync=null,INVst={loading:0,err:''},DEALERS=null,IF='open';
+const DEALER_DEF=['DAS Trucks','Perkins Motors'];
+const COUNTED=['UNPAID','SCHEDULED','PARTIALLY_PAID','PAID','PAYMENT_PENDING'];
+const invName=r=>(r&&(r.company_name||[r.given_name,r.family_name].filter(Boolean).join(' ')))||'Unknown';
+const dealersList=()=>DEALERS||DEALER_DEF;
+const isDealer=n=>dealersList().some(d=>d.toLowerCase()===String(n||'').toLowerCase());
+const locDate=iso=>iso?ymd(new Date(iso)):'';
+function normInv(x){const pr=(x.payment_requests||[]);const amt=pr.reduce((s,p)=>s+((p.computed_amount_money||{}).amount||0),0)/100,paid=pr.reduce((s,p)=>s+((p.total_completed_amount_money||{}).amount||0),0)/100;
+  const due=pr.map(p=>p.due_date).filter(Boolean).sort().pop()||'';
+  return{id:x.id,num:x.invoice_number||'',name:invName(x.primary_recipient),title:(x.title||'').slice(0,140),amt,paid:x.status==='PAID'?amt:paid,status:x.status||'',date:x.sale_or_service_date||locDate(x.created_at),due,paidOn:x.status==='PAID'?locDate(x.updated_at):'',url:/^https:\/\/(app\.)?squareup\.com\//.test(x.public_url||'')?x.public_url:''}}
+const dInv=()=>INV.filter(i=>COUNTED.includes(i.status)&&isDealer(i.name));
+const invOwed=i=>Math.max(0,Math.round((i.amt-i.paid)*100)/100);
+const invOverdue=i=>invOwed(i)>0&&i.due&&i.due<today();
+const daysLate=i=>Math.round((pd(today())-pd(i.due))/864e5);
+function invStatus(i){if(!invOwed(i))return`<span class="tag">Paid${i.paidOn?' '+shortD(i.paidOn):''}</span>`;if(invOverdue(i))return`<span class="tag due">Overdue ${daysLate(i)} day${daysLate(i)===1?'':'s'}</span>`;if(i.status==='PARTIALLY_PAID')return`<span class="tag due">Part paid</span>`;return`<span class="tag">Due ${i.due?shortD(i.due):''}</span>`}
+const invRow=i=>`<div class="card item"><div class="grow"><b>${esc(i.name)}</b><div class="meta">#${esc(i.num)} · ${shortD(i.date)}${i.title?`<br>${esc(i.title)}`:''}</div></div><div style="text-align:right"><div class="price">${money(i.amt)}</div>${invStatus(i)}</div></div>`;
+async function sqCall(service,method,request){const r=await mcp.callTool('Square','make_api_request_read',{service,method,request,characterization:'tracking invoice payment status'},{cache:false});let p=r&&r.payload;if(typeof p==='string'){try{p=JSON.parse(p)}catch{p={}}}return p||{}}
+async function syncInvoices(manual){
+  if(!mcp||INVst.loading)return;INVst.loading=1;INVst.err='';soft();
+  try{
+    let loc='LNYDH0MBRZ4GF';try{const L=await sqCall('locations','list',{});const a=(L.locations||[]).find(l=>l.status==='ACTIVE');if(a)loc=a.id}catch(e){if(e&&e.code&&e.code!=='tool_error')throw e}
+    const out=[];let cursor=null,pages=0;const since=ymd(new Date(Date.now()-550*864e5));
+    do{const req={location_id:loc,limit:200};if(cursor)req.cursor=cursor;const p=await sqCall('invoices','list',req);for(const x of(p.invoices||[]))out.push(normInv(x));cursor=p.cursor||null;pages++}while(cursor&&pages<6);
+    const keep=out.filter(i=>i.date>=since).sort((a,b)=>b.date.localeCompare(a.date)||b.num.localeCompare(a.num));
+    const changed=JSON.stringify(keep)!==JSON.stringify(INV);INV=keep;INVsync=Date.now();
+    if(db&&changed){try{await db.doc('square/invoices').set({list:keep,synced:INVsync})}catch{}}
+    if(manual)toast('Invoices updated from Square');
+  }catch(e){INVst.err=typeof sqErr==='function'?sqErr(e):'Couldn’t reach Square.'}
+  INVst.loading=0;soft();
+}
+function invoicesView(){
+  const all=dInv(),open=all.filter(invOwed).sort((a,b)=>(a.due||'').localeCompare(b.due||'')),shown=IF==='open'?open:IF==='paid'?all.filter(i=>!invOwed(i)):all;
+  const names=[...new Set(INV.map(i=>i.name))].sort((a,b)=>a.localeCompare(b)),yr=String(new Date().getFullYear());
+  const per=dealersList().map(d=>{const di=all.filter(i=>i.name.toLowerCase()===d.toLowerCase());return{d,owed:di.reduce((s,i)=>s+invOwed(i),0),late:di.filter(invOverdue).length,yr:di.filter(i=>i.date.startsWith(yr)).reduce((s,i)=>s+i.amt,0)}});
+  return header(`<h1>Dealer invoices</h1><p style="margin:8px 0 0;opacity:.85">From Square, read only.</p>`,'Back')+`<main class="main"><div class="wrap">
+   <div class="snav" style="text-align:left"><div class="meta">${INVst.loading?'Updating from Square…':INVsync?'Updated '+new Date(INVsync).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'Not updated yet'}</div><button class="btn sm" data-act="invsync"${INVst.loading||!mcp?' disabled':''}>Refresh</button></div>
+   ${INVst.err?`<div class="note">${esc(INVst.err)}</div>`:''}${!mcp?'<div class="note">Square isn’t available on this screen right now, so this shows the last saved copy.</div>':''}
+   <div class="stats">${per.map(p=>`<div class="stat"><b>${money0(p.owed)}</b><span>${esc(p.d)} owes${p.late?` · ${p.late} late`:''}<br>${money0(p.yr)} billed in ${yr}</span></div>`).join('')}</div>
+   <div class="chips" style="margin:4px 0 12px"><button class="btn sm${IF==='open'?' on':''}" data-act="invf" data-f="open">Unpaid (${open.length})</button><button class="btn sm${IF==='paid'?' on':''}" data-act="invf" data-f="paid">Paid</button><button class="btn sm${IF==='all'?' on':''}" data-act="invf" data-f="all">All</button></div>
+   ${shown.length?shown.map(invRow).join(''):`<div class="card empty">${INVsync||INV.length?'No invoices here.':'Tap Refresh to load your invoices from Square.'}</div>`}
+   <div class="card" style="margin-top:22px"><h3>Which Square customers are dealers?</h3><p class="meta" style="margin:6px 0 8px">Only their invoices count in your sales. Leave out regular customers whose repairs you already log as jobs, so they aren’t counted twice.</p>
+   ${names.length?`<form id="df">${names.map(n=>`<label style="display:flex;gap:10px;align-items:center;color:var(--ink);font-weight:500;margin:8px 0"><input type="checkbox" name="d" value="${esc(n)}"${isDealer(n)?' checked':''} style="width:22px;min-height:22px;flex:none"> ${esc(n)} <span class="meta">(${INV.filter(i=>i.name===n).length})</span></label>`).join('')}<button class="btn pri big" type="submit">Save dealer list</button></form>`:'<p class="meta">Load invoices first.</p>'}</div>
+  </div></main>`;
+}
+
 /* sales */
 const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
 const DAYS=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
@@ -177,32 +223,35 @@ function weekRange(off){const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDa
 function monthRange(off){const t=new Date(),s=new Date(t.getFullYear(),t.getMonth()+off,1),e=new Date(t.getFullYear(),t.getMonth()+off+1,0);return[ymd(s),ymd(e)]}
 const shortD=s=>pd(s).toLocaleDateString(undefined,{month:'short',day:'numeric'});
 function money0(n){return'$'+Math.round(n).toLocaleString()}
-function tally(js){let billed=0,coll=0,owed=0,card=0,cash=0,ins=0,reps=0,insR=0,insW=0,custOwed=0;
+function tally(js,ivs=[]){let billed=0,coll=0,owed=0,card=0,cash=0,ins=0,reps=0,insR=0,insW=0,custOwed=0,dlr=0,dlrP=0,dlrO=0;
+  for(const i of ivs){const o=invOwed(i);billed+=i.amt;dlr+=i.amt;coll+=i.amt-o;owed+=o;dlrP+=i.amt-o;dlrO+=o}
   for(const j of js){const t=jTotal(j),io=insOwed(j),cp=custUnpaid(j)?Math.max(0,t-io):(+j.charge||0);billed+=t;reps+=itemsOf(j).length;
     if(custUnpaid(j)){owed+=cp;custOwed+=cp}else{coll+=cp;if(j.paid==='Cash')cash+=cp;else card+=cp}
     if(io){ins+=io;if(insPending(j)){owed+=io;insW+=io}else{coll+=io;insR+=io}}}
-  return{billed,coll,owed,card,cash,ins,reps,insR,insW,custOwed,visits:js.length}}
+  return{billed,coll,owed,card,cash,ins,reps,insR,insW,custOwed,dlr,dlrP,dlrO,invs:ivs.length,visits:js.length}}
 let SV={mode:'week',off:0};
+const invIn=(a,b)=>dInv().filter(i=>i.date>=a&&i.date<=b);
 function bars(rows){const mx=Math.max(1,...rows.map(r=>r.v));return`<div class="bars">${rows.map(r=>`<${r.act?'button':'div'} class="bar${r.cur?' cur':''}"${r.act?` data-act="${r.act}" data-o="${r.o}"`:''}><span class="bl">${esc(r.l)}</span><span class="bt"><i style="width:${r.v?Math.max(2,r.v/mx*100):0}%"></i></span><span class="bv">${r.v?money0(r.v):'–'}</span></${r.act?'button':'div'}>`).join('')}</div>`}
 function salesView(){
   const all=list('jobs'),wk=SV.mode==='week',[s,e]=wk?weekRange(SV.off):monthRange(SV.off);
   const js=all.filter(j=>j.date>=s&&j.date<=e).sort((a,b)=>(b.date||'').localeCompare(a.date||''));
-  const T=tally(js),label=wk?`${shortD(s)} – ${shortD(e)}`:`${MONTHS[pd(s).getMonth()]} ${pd(s).getFullYear()}`;
+  const iv=invIn(s,e).sort((a,b)=>b.date.localeCompare(a.date)),T=tally(js,iv),label=wk?`${shortD(s)} – ${shortD(e)}`:`${MONTHS[pd(s).getMonth()]} ${pd(s).getFullYear()}`;
   const cur=SV.off===0?(wk?'This week':'This month'):SV.off===-1?(wk?'Last week':'Last month'):'';
   let inner;
-  if(wk)inner=bars(DAYS.map((d,i)=>{const day=new Date(pd(s));day.setDate(day.getDate()+i);const k=ymd(day);return{l:`${d} ${day.getDate()}`,v:tally(all.filter(j=>j.date===k)).billed,cur:k===ymd(new Date())}}));
-  else{const rows=[];let d=pd(s);while(ymd(d)<=e){const a=ymd(d),z=new Date(d);z.setDate(z.getDate()+(6-((z.getDay()+6)%7)));const b=ymd(z)>e?e:ymd(z);rows.push({l:`${pd(a).getDate()}–${pd(b).getDate()}`,v:tally(all.filter(j=>j.date>=a&&j.date<=b)).billed,cur:ymd(new Date())>=a&&ymd(new Date())<=b});d=new Date(z);d.setDate(d.getDate()+1)}inner=bars(rows)}
-  const hist=[];for(let o=0;o>-(wk?8:12);o--){const[a,b]=wk?weekRange(o):monthRange(o);hist.push({l:wk?shortD(a):MONTHS[pd(a).getMonth()].slice(0,3)+(pd(a).getFullYear()!==new Date().getFullYear()?' '+String(pd(a).getFullYear()).slice(2):''),v:tally(all.filter(j=>j.date>=a&&j.date<=b)).billed,cur:o===SV.off,act:'sgo',o})}
+  if(wk)inner=bars(DAYS.map((d,i)=>{const day=new Date(pd(s));day.setDate(day.getDate()+i);const k=ymd(day);return{l:`${d} ${day.getDate()}`,v:tally(all.filter(j=>j.date===k),invIn(k,k)).billed,cur:k===ymd(new Date())}}));
+  else{const rows=[];let d=pd(s);while(ymd(d)<=e){const a=ymd(d),z=new Date(d);z.setDate(z.getDate()+(6-((z.getDay()+6)%7)));const b=ymd(z)>e?e:ymd(z);rows.push({l:`${pd(a).getDate()}–${pd(b).getDate()}`,v:tally(all.filter(j=>j.date>=a&&j.date<=b),invIn(a,b)).billed,cur:ymd(new Date())>=a&&ymd(new Date())<=b});d=new Date(z);d.setDate(d.getDate()+1)}inner=bars(rows)}
+  const hist=[];for(let o=0;o>-(wk?8:12);o--){const[a,b]=wk?weekRange(o):monthRange(o);hist.push({l:wk?shortD(a):MONTHS[pd(a).getMonth()].slice(0,3)+(pd(a).getFullYear()!==new Date().getFullYear()?' '+String(pd(a).getFullYear()).slice(2):''),v:tally(all.filter(j=>j.date>=a&&j.date<=b),invIn(a,b)).billed,cur:o===SV.off,act:'sgo',o})}
   return header(`<h1>Sales</h1><div class="chips" style="margin-top:12px"><button class="btn sm${wk?' on':''}" data-act="smode" data-m="week">Week (Mon–Sun)</button><button class="btn sm${wk?'':' on'}" data-act="smode" data-m="month">Month</button></div>`,'Back')+
   `<main class="main"><div class="wrap">
    <div class="snav"><button class="btn sm" data-act="sprev" aria-label="Previous">‹</button><div><b>${esc(label)}</b>${cur?`<div class="meta">${cur}</div>`:''}</div><button class="btn sm" data-act="snext" aria-label="Next"${SV.off>=0?' disabled':''}>›</button></div>
-   <div class="card shero"><span class="meta">Billed</span><div class="sbig">${money(T.billed)}</div><div class="meta">${T.visits} visit${T.visits===1?'':'s'} · ${T.reps} repair${T.reps===1?'':'s'}${T.visits?` · avg ${money0(T.billed/T.visits)} a visit`:''}</div></div>
+   <div class="card shero"><span class="meta">Billed</span><div class="sbig">${money(T.billed)}</div><div class="meta">${T.visits} visit${T.visits===1?'':'s'} · ${T.reps} repair${T.reps===1?'':'s'}${T.invs?` · ${T.invs} dealer invoice${T.invs===1?'':'s'} (${money0(T.dlr)})`:''}</div></div>
    <div class="stats"><div class="stat"><b>${money0(T.coll)}</b><span>Collected</span></div><div class="stat"><b>${money0(T.owed)}</b><span>Still owed</span></div><div class="stat"><b>${money0(T.ins)}</b><span>From insurance</span></div></div>
    <div class="card"><h3>${wk?'By day':'By week'}</h3>${inner}</div>
-   <div class="card"><h3>Where the money comes from</h3>${bars([{l:'Card',v:T.card},{l:'Cash',v:T.cash},{l:'Ins. received',v:T.insR},{l:'Ins. waiting',v:T.insW},{l:'Customer owes',v:T.custOwed}])}</div>
+   <div class="card"><h3>Where the money comes from</h3>${bars([{l:'Card',v:T.card},{l:'Cash',v:T.cash},{l:'Ins. received',v:T.insR},{l:'Ins. waiting',v:T.insW},{l:'Customer owes',v:T.custOwed},{l:'Dealers paid',v:T.dlrP},{l:'Dealers owe',v:T.dlrO}])}</div>
    <div class="card"><h3>${wk?'Last 8 weeks':'Last 12 months'}</h3><p class="meta" style="margin:4px 0 0">Tap one to open it.</p>${bars(hist)}</div>
    <div class="sec"><h2>Jobs</h2><span class="meta">${js.length}</span></div>
    ${js.length?js.map(jobRow).join(''):'<div class="card empty">No jobs in this period.</div>'}
+   ${iv.length?`<div class="sec"><h2>Dealer invoices</h2><span class="meta">${iv.length} · ${money(T.dlr)}</span></div>${iv.map(invRow).join('')}`:''}
   </div></main>`;
 }
 
@@ -246,6 +295,7 @@ const header=(inner,back)=>`<header class="top"><svg class="glass" viewBox="0 0 
 function home(){
   const jobs=list('jobs').sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.created||0)-(a.created||0));
   const [ws,we]=weekRange(0),[ms,me]=monthRange(0);
+  const wi=invIn(ws,we),mi=invIn(ms,me),openInv=dInv().filter(invOwed).sort((a,b)=>(a.due||'').localeCompare(b.due||''));
   const week=jobs.filter(j=>j.date>=ws&&j.date<=we),month=jobs.filter(j=>j.date>=ms&&j.date<=me),unpaid=jobs.filter(j=>custUnpaid(j)||insPending(j)),insList=jobs.filter(insPending);
   let results='';
   if(q.trim()){
@@ -259,10 +309,11 @@ function home(){
   `<main class="main"><div class="wrap">
     ${status?`<div class="note">${esc(status)}</div>`:''}
     ${results||`
-    <div class="stats"><button class="stat" data-act="sales" data-m="week"><b>${money(week.reduce((s,j)=>s+jTotal(j),0))}</b><span>This week · ${week.length} job${week.length===1?'':'s'}</span></button><button class="stat" data-act="sales" data-m="month"><b>${money(month.reduce((s,j)=>s+jTotal(j),0))}</b><span>${MONTHS[new Date().getMonth()]} · ${month.length} job${month.length===1?'':'s'}</span></button><div class="stat"><b>${unpaid.length}</b><span>Waiting on payment</span></div></div>
+    <div class="stats"><button class="stat" data-act="sales" data-m="week"><b>${money0(tally(week,wi).billed)}</b><span>This week · ${week.length} job${week.length===1?'':'s'}${wi.length?` + ${wi.length} inv.`:''}</span></button><button class="stat" data-act="sales" data-m="month"><b>${money0(tally(month,mi).billed)}</b><span>${MONTHS[new Date().getMonth()]} · ${month.length} job${month.length===1?'':'s'}${mi.length?` + ${mi.length} inv.`:''}</span></button><div class="stat"><b>${unpaid.length+openInv.length}</b><span>Waiting on payment</span></div></div>
     <button class="btn" data-act="sales" data-m="week" style="width:100%;margin:-8px 0 6px">See sales by week and month ›</button>
     ${(()=>{const hasJob=new Set(jobs.map(j=>j.vehicleId)),nj=list('vehicles').filter(v=>!hasJob.has(v.id)).sort((a,b)=>(b.created||0)-(a.created||0));
       return nj.length?`<div class="sec"><h2>Cars with no repair yet</h2><span class="meta">${nj.length}</span></div>${nj.slice(0,6).map(v=>{const c=custOf(v);return`<div class="card item" data-act="openveh" data-id="${esc(v.id)}" role="button" tabindex="0">${plateHTML(v)}<div class="grow"><b>${esc(c.name||vDesc(v))}</b><div class="meta">${esc(vDesc(v))}${v.created?' · added '+fmtDate(ymd(new Date(v.created))):''}</div></div><button type="button" class="btn sm pri" data-act="newjobfor" data-id="${esc(v.id)}">+ Repair</button></div>`}).join('')}${nj.length>6?`<p class="meta">${nj.length-6} more. Use search to find them.</p>`:''}`:''})()}
+    ${openInv.length||INV.length||mcp?`<div class="sec"><h2>Dealer invoices to collect</h2><span class="meta">${money(openInv.reduce((s,i)=>s+invOwed(i),0))}</span></div>${openInv.slice(0,5).map(invRow).join('')}${!openInv.length?`<div class="card empty" style="padding:16px">${INVst.loading?'Checking Square…':'All dealer invoices are paid.'}</div>`:''}<button class="btn" data-act="invoices" style="width:100%;margin-bottom:6px">All dealer invoices${openInv.length>5?` (${openInv.length} unpaid)`:''} ›</button>`:''}
     ${insList.length?`<div class="sec"><h2>Insurance checks to collect</h2><span class="meta">${money(insList.reduce((s,j)=>s+insOwed(j),0))}</span></div>${insList.map(j=>{const v=vehOf(j);return`<div class="card item" data-act="openveh" data-id="${esc(j.vehicleId)}" role="button" tabindex="0">${plateHTML(v)}<div class="grow"><b>${esc(j.ins||'Insurance')}</b><div class="meta">${esc(custOf(v).name||'')} · ${fmtDate(j.date)}${j.claim?' · claim '+esc(j.claim):''}</div></div><div class="price">${money(insOwed(j))}</div></div>`}).join('')}`:''}
     <div class="sec"><h2>Recent repairs</h2><button class="btn" data-act="newveh">+ New car</button></div>
     ${jobs.length?jobs.slice(0,12).map(jobRow).join(''):`<div class="card empty">No repairs yet.<br>Scan a plate or VIN to add your first car.</div>`}
@@ -518,22 +569,23 @@ async function saveJob(f){
 /* export */
 function loadXLSX(){return window.XLSX?Promise.resolve(window.XLSX):new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';s.onload=()=>window.XLSX?res(window.XLSX):rej();s.onerror=rej;document.head.appendChild(s)})}
 function exportRows(){
+  const invoices=dInv().map(i=>({'Service date':i.date,'Dealer':i.name,'Invoice #':i.num,'Title':i.title,'Amount ($)':i.amt,'Paid ($)':Math.round((i.amt-invOwed(i))*100)/100,'Owed ($)':invOwed(i),'Due':i.due,'Status':invOwed(i)?(invOverdue(i)?'Overdue':'Unpaid'):'Paid','Paid on':i.paidOn}));
   const custs=list('customers'),vehs=list('vehicles');
   const jobs=list('jobs').sort((a,b)=>(b.date||'').localeCompare(a.date||''));
   const repairs=jobs.map(j=>{const v=vehOf(j),c=custOf(v);return{'Date':j.date||'','Customer':c.name||'','Phone':c.phone||'','Plate':v.plate||'','State':v.state||'','VIN':v.vin||'','Year':v.year||'','Make':v.make||'','Model':v.model||'','Repair':summary(j),'Number of repairs':itemsOf(j).length,'Crack lengths (in)':itemsOf(j).map(i=>i.length).filter(Boolean).join(', '),'Where on glass':itemsOf(j).map(i=>i.spot).filter(Boolean).join(', '),'Total ($)':jTotal(j),'Customer paid ($)':+j.charge||0,'Customer paid by':j.paid||'','Insurance pays ($)':insOwed(j)||'','Insurance check':insOwed(j)?(j.insStatus==='Check received'?'Received '+(j.insDate||''):'Waiting'):'','Square receipt #':j.square||'','Square receipt link':j.receiptUrl||'','Insurance':j.ins||'','Claim #':j.claim||'','Notes':j.notes||'','Before photos':(j.before||[]).length,'After photos':(j.after||[]).length,'Repair ID':j.id}});
   const customers=custs.map(c=>({'Name':c.name||'','Phone':c.phone||'','Email':c.email||'','Notes':c.notes||'','Cars':vehs.filter(v=>v.customerId===c.id).map(v=>v.plate||v.vin).join(', '),'Repairs':jobs.filter(j=>vehOf(j).customerId===c.id).length,'Total billed ($)':jobs.filter(j=>vehOf(j).customerId===c.id).reduce((s,j)=>s+jTotal(j),0),'Customer ID':c.id}));
   const cars=vehs.map(v=>({'Plate':v.plate||'','State':v.state||'','VIN':v.vin||'','Year':v.year||'','Make':v.make||'','Model':v.model||'','Color':v.color||'','Owner':custOf(v).name||'','Repairs':jobsFor(v.id).length,'Car ID':v.id}));
-  return{repairs,customers,cars};
+  return{repairs,customers,cars,invoices};
 }
 const csvOf=rows=>{if(!rows.length)return'';const k=Object.keys(rows[0]),q=x=>{const s=String(x??'');return/[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};return[k.map(q).join(','),...rows.map(r=>k.map(n=>q(r[n])).join(','))].join('\n')};
 async function doExport(){
   if(!downloads){toast('Downloads aren’t available here.');return}
-  const R=exportRows();if(!R.repairs.length&&!R.customers.length){toast('Nothing to export yet.');return}
+  const R=exportRows();if(!R.repairs.length&&!R.customers.length&&!R.invoices.length){toast('Nothing to export yet.');return}
   const stamp=today();
   busy('Preparing your file…');
   let file;
   try{const X=await loadXLSX(),wb=X.utils.book_new();
-    for(const[n,rows]of[['Repairs',R.repairs],['Customers',R.customers],['Cars',R.cars]]){const ws=X.utils.json_to_sheet(rows.length?rows:[{}]);if(rows.length)ws['!cols']=Object.keys(rows[0]).map(k=>({wch:Math.min(40,Math.max(k.length,...rows.map(r=>String(r[k]).length))+2)}));X.utils.book_append_sheet(wb,ws,n)}
+    for(const[n,rows]of[['Repairs',R.repairs],['Dealer invoices',R.invoices],['Customers',R.customers],['Cars',R.cars]]){const ws=X.utils.json_to_sheet(rows.length?rows:[{}]);if(rows.length)ws['!cols']=Object.keys(rows[0]).map(k=>({wch:Math.min(40,Math.max(k.length,...rows.map(r=>String(r[k]).length))+2)}));X.utils.book_append_sheet(wb,ws,n)}
     file={filename:`rockyfix-records-${stamp}.xlsx`,data:new Uint8Array(X.write(wb,{type:'array',bookType:'xlsx'}))};
   }catch{file={filename:`rockyfix-repairs-${stamp}.csv`,data:'\ufeff'+csvOf(R.repairs)}}
   busy('');
@@ -556,6 +608,9 @@ function lbClose(){$('#lb').hidden=true;document.body.style.overflow='';$('#lbim
 app.addEventListener('click',e=>{
   const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act;
   if(a==='export'){doExport();return}
+  if(a==='invoices'){IF='open';view={name:'invoices'};render();scrollTo(0,0);return}
+  if(a==='invsync'){syncInvoices(1);return}
+  if(a==='invf'){IF=b.dataset.f;render();return}
   if(a==='newjobfor'){pend={before:[],after:[]};sq={open:0,loading:0,list:[],cursor:null,err:''};view={name:'jform',vid:b.dataset.id,data:{}};render();scrollTo(0,0);return}
   if(a==='sales'){SV={mode:b.dataset.m||'week',off:0};view={name:'sales'};render();scrollTo(0,0);return}
   if(a==='smode'){SV={mode:b.dataset.m,off:0};render();return}
@@ -602,7 +657,7 @@ app.addEventListener('change',e=>{
   if(t.id==='cust'){const c=S.customers[t.value]||{},f=$('#vf');f.cname.value=c.name||'';f.cphone.value=c.phone||'';f.cemail.value=c.email||'';f.cnotes.value=c.notes||''}
   else if(t.dataset.ph){const k=t.dataset.ph,f=$('#jf'),d=readJobForm(f);for(const file of t.files)pend[k].push({file,url:URL.createObjectURL(file)});view.data=d;render()}
 });
-app.addEventListener('submit',e=>{e.preventDefault();if(e.target.id==='sf')saveSettings(e.target);else if(e.target.id==='vf')saveVehicle(e.target);else if(e.target.id==='jf')saveJob(e.target)});
+app.addEventListener('submit',e=>{e.preventDefault();if(e.target.id==='df'){const ds=[...e.target.querySelectorAll('[name=d]:checked')].map(x=>x.value);DEALERS=ds;if(db)db.doc('settings/invoices').set({dealers:ds,updated:Date.now()}).then(()=>toast('Dealer list saved'),()=>toast('Couldn’t save.'));render();return}if(e.target.id==='sf')saveSettings(e.target);else if(e.target.id==='vf')saveVehicle(e.target);else if(e.target.id==='jf')saveJob(e.target)});
 $('#scanIn').addEventListener('change',e=>{const f=e.target.files[0];if(f)onScan(f)});
 
 /* start */
@@ -613,6 +668,9 @@ render();
   [db,assets,sample,downloads,mcp]=await Promise.all(['db','assets','sample','downloads','mcp'].map(n=>claude.use(n).catch(()=>null)));
   if(!db){clearTimeout(timer);status='Sign in to claude.ai to save and see your records.';soft();return}
   if(sample){try{canImg=!!(await sample.limits()).images}catch{canImg=false}}
+  db.doc('square/invoices').onSnapshot(s=>{if(s.exists){const d=s.data();if(Array.isArray(d.list)&&!INVst.loading){INV=d.list;INVsync=INVsync||d.synced||null;soft()}}},()=>{});
+  db.doc('settings/invoices').onSnapshot(s=>{if(s.exists&&Array.isArray(s.data().dealers)){DEALERS=s.data().dealers;soft()}},()=>{});
+  if(mcp)setTimeout(()=>syncInvoices(0),1500);
   db.doc('settings/review').onSnapshot(s=>{if(s.exists){REV={...REV_DEF,...s.data()};if(REV.template===OLD_TPL)REV.template=REV_DEF.template;if(view.name!=='settings')soft()}},()=>{});
   for(const c of['customers','vehicles','jobs']){
     db.collection(c).onSnapshot(snap=>{const o={};for(const d of snap.docs)o[d.id]=d.data();S[c]=o;
